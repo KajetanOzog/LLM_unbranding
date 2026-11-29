@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Run the per-brand hyperparameter sweep used for the weight-space baselines
-# in arXiv:2609.37127. Execute from open-unlearning/.
 set -euo pipefail
 
 MODEL_CONFIG="${MODEL_CONFIG:-Llama-3.1-8B-Instruct}"

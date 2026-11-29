@@ -4,8 +4,8 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
-#SBATCH --time=04:00:00
-#SBATCH --partition=plgrid-gpu-gh200
+#SBATCH --time=00:30:00
+#SBATCH --partition=plgrid-gpu-a100 
 #SBATCH --output=logs/download-models-%j.out
 #SBATCH --error=logs/download-models-%j.err
 
@@ -93,6 +93,7 @@ for MODEL_ID in "${MODELS[@]}"; do
         --env HF_HOME="$HF_HOME" \
         --env HF_HUB_CACHE="$HF_HUB_CACHE" \
         --env HF_HUB_DISABLE_XET=1 \
+        --env HF_TOKEN="$HF_TOKEN" \
         --env MODEL_ID="$MODEL_ID" \
         --env MODEL_DIR="$MODEL_DIR" \
         "$CONTAINER" \

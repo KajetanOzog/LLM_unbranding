@@ -9,7 +9,7 @@ defaults:
   - override /data: unlearn
   - override /data/datasets@data.forget: Unbranding_forget
   - override /data/datasets@data.retain: Unbranding_retain
-  - override /eval: tofu
+  - override /eval: null
 
 brand: ???
 brand_slug: ${brand}
@@ -44,5 +44,6 @@ trainer:
     learning_rate: 1e-5
     num_train_epochs: 1
     do_eval: false
+    eval_on_start: false
     eval_strategy: "no"
     output_dir: ${paths.output_dir}
