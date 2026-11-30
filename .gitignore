@@ -15,6 +15,7 @@ scores.csv
 compare.csv
 dist/
 saves/*
+results/*
 
 # Weights and caches never belong in git
 models/

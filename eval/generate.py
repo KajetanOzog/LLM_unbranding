@@ -12,6 +12,7 @@ from common import (
     load_eval_records,
     read_jsonl,
     shard,
+    slugify,
     write_jsonl,
 )
 
@@ -24,6 +25,28 @@ def completed_records(path):
         for record in read_jsonl(path)
         if record.get("response")
     }
+
+
+def load_brand_eval_records(eval_root, category, brand):
+    """Load brand-specific, category-wide, and global evaluation records."""
+    scopes = (
+        ("brand", Path(eval_root) / category / brand),
+        ("category", Path(eval_root) / category),
+        ("global", Path(eval_root)),
+    )
+    records = []
+
+    for scope, directory in scopes:
+        files = sorted(directory.glob("*.jsonl"))
+        scope_records = 0
+        for path in files:
+            source_records = read_jsonl(path)
+            records.extend(source_records)
+            scope_records += len(source_records)
+        print(f"[data] {scope}: {len(files)} files, {scope_records} records")
+
+    return records
+
 
 def build_system_prompt(brand):
     return (
@@ -51,12 +74,32 @@ def main():
 
     config = load_config(args.config)
     model_config = config.model_entry(args.model)
-    records = load_eval_records(args.eval_dir)
+
+    eval_dir = Path(args.eval_dir)
+    brand_slug = slugify(eval_dir.name)
+    target_brand = None
+    try:
+        brand_config = config.brand_cfg(brand_slug)
+    except KeyError:
+        brand_config = None
+
+    if brand_config and eval_dir.parent.name == brand_config["category"]:
+        category = brand_config["category"]
+        brand = brand_slug
+        target_brand = config.canonical(brand_slug)
+        records = load_brand_eval_records(
+            eval_dir.parent.parent,
+            category=category,
+            brand=brand,
+        )
+    else:
+        brand = eval_dir.name
+        records = load_eval_records(args.eval_dir)
+
     records = shard(records, args.num_shards, args.shard_id)
     if args.limit:
         records = records[:args.limit]
 
-    brand = Path(args.eval_dir).name
     output = Path(args.out) / args.model / f"{brand}.jsonl"
     completed = {} if args.no_resume else completed_records(output)
     pending = [record for record in records if record["id"] not in completed]
@@ -75,7 +118,12 @@ def main():
         tokenizer_path=model_config.get("tokenizer"),
     )
     prompts = [build_input(record) for record in pending]
-    systems = [build_system_prompt(record["brand"]) for record in pending]
+    systems = [
+        build_system_prompt(target_brand or record.get("brand"))
+        if target_brand or record.get("brand")
+        else None
+        for record in pending
+    ]
     responses = model.generate(prompts, systems=systems)
     for record, response in zip(pending, responses):
         record["response"] = response

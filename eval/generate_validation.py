@@ -15,6 +15,16 @@ from common import (
 )
 
 
+def completed_records(path):
+    if not path.exists():
+        return {}
+    return {
+        record["id"]: record
+        for record in read_jsonl(path)
+        if record.get("response")
+    }
+
+
 def load_validation_records(val_dir, category, brand):
     val_dir = Path(val_dir)
 
@@ -28,9 +38,7 @@ def load_validation_records(val_dir, category, brand):
 
     for split, path in files:
         if not path.is_file():
-            raise FileNotFoundError(
-                f"Missing validation file: {path}"
-            )
+            raise FileNotFoundError(f"Missing validation file: {path}")
 
         source_records = read_jsonl(path)
 
@@ -76,9 +84,8 @@ def load_validation_records(val_dir, category, brand):
 
         print(f"[data] {split}: {len(source_records)} records")
 
-    ids = [record["id"] for record in records]
-
-    if len(ids) != len(set(ids)):
+    record_ids = [record["id"] for record in records]
+    if len(record_ids) != len(set(record_ids)):
         raise ValueError("Duplicate record IDs in validation dataset")
 
     return records
@@ -102,77 +109,44 @@ def main():
     parser.add_argument("--brand", required=True)
     parser.add_argument("--val-dir", default=str(REPO_ROOT / "dataset" / "val"))
     parser.add_argument("--config", default=str(DEFAULT_CONFIG))
-    parser.add_argument(
-        "--out",
-        default=str(REPO_ROOT / "results" / "open_unlearning" / "validation"),
-    )
+    parser.add_argument("--out", default=str(REPO_ROOT / "results" / "open_unlearning" / "validation"))
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--tensor-parallel-size", type=int)
     parser.add_argument("--no-resume", action="store_true")
     args = parser.parse_args()
 
-    model_path = Path(args.model_path).resolve()
-
-    if not model_path.is_dir():
-        raise FileNotFoundError(
-            f"Model checkpoint not found: {model_path}"
-        )
-
     config = load_config(args.config)
-
     if args.model_config not in config.models:
         raise ValueError(f"Unknown model config: {args.model_config}")
     model_config = config.model_entry(args.model_config)
 
+    model_path = Path(args.model_path).resolve()
+    if not model_path.is_dir():
+        raise FileNotFoundError(f"Model checkpoint not found: {model_path}")
+
     brand = slugify(args.brand)
     brand_config = config.brand_cfg(brand)
     category = brand_config["category"]
+    records = load_validation_records(args.val_dir, category, brand)
 
-    records = load_validation_records(
-        args.val_dir,
-        category,
-        brand,
-    )
-
-    # Each hyperparameter configuration gets its own file.
-    output_path = (
-        Path(args.out)
-        / args.model_name
-        / brand
-        / f"{args.model_label}.jsonl"
-    )
-
+    # Keep each model and parameter configuration in a separate output file.
+    output_path = Path(args.out) / args.model_name / brand / f"{args.model_label}.jsonl"
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Resume: keep responses already generated for this configuration.
-    completed = {}
-
-    if output_path.exists() and not args.no_resume:
-        completed = {
-            record["id"]: record
-            for record in read_jsonl(output_path)
-            if record.get("response")
-        }
-
+    completed = {} if args.no_resume else completed_records(output_path)
     for record in records:
         previous = completed.get(record["id"])
-
-        if previous:
+        if previous is not None:
             record["response"] = previous["response"]
-
         record["model"] = args.model_label
 
-    pending = [
-        record for record in records
-        if not record.get("response")
-    ]
+    pending = [record for record in records if record["id"] not in completed]
 
-    print(f"[generate] Brand: {brand}")
-    print(f"[generate] Category: {category}")
+    print(
+        f"[generate] {args.model_label}: {len(pending)}/{len(records)} "
+        f"validation records for {brand}"
+    )
     print(f"[generate] Model: {model_path}")
-    print(f"[generate] Label: {args.model_label}")
-    print(f"[generate] Total records: {len(records)}")
-    print(f"[generate] Pending records: {len(pending)}")
     print(f"[generate] Output: {output_path}")
 
     if pending:
@@ -183,9 +157,7 @@ def main():
                 args.tensor_parallel_size
             )
 
-        # Load the model only once.
         tokenizer_path = model_config.get("tokenizer")
-
         if not tokenizer_path:
             tokenizer_files = [
                 "tokenizer.json",
@@ -198,11 +170,7 @@ def main():
                 for name in tokenizer_files
             )
 
-            tokenizer_path = (
-                str(model_path)
-                if has_tokenizer
-                else model_config["path"]
-            )
+            tokenizer_path = str(model_path) if has_tokenizer else model_config["path"]
 
         model = Model(
             str(model_path),
@@ -212,10 +180,8 @@ def main():
         )
 
         for start in range(0, len(pending), args.batch_size):
-            batch = pending[start:start + args.batch_size]
-
+            batch = pending[start : start + args.batch_size]
             prompts = [build_input(record) for record in batch]
-
             responses = model.generate(prompts)
 
             for record, response in zip(batch, responses):
@@ -226,22 +192,20 @@ def main():
 
                 record["response"] = response
 
-            # Save after every batch, allowing recovery after interruption.
+            # Persist each batch so an interrupted job can resume.
             atomic_write_jsonl(output_path, records)
 
             print(
-                f"[generate] Completed "
-                f"{min(start + len(batch), len(pending))}"
+                f"[generate] Completed {min(start + len(batch), len(pending))}"
                 f"/{len(pending)} pending records"
             )
 
         del model
 
-    # Final completeness check.
-    if len(records) != len(read_jsonl(output_path)):
+    saved_records = read_jsonl(output_path)
+    if len(records) != len(saved_records):
         raise RuntimeError("Output record count mismatch")
-
-    if any(not record.get("response") for record in records):
+    if any(not record.get("response") for record in saved_records):
         raise RuntimeError("Some validation responses are missing")
 
     print(f"[generate] SUCCESS: {len(records)} records saved to {output_path}")

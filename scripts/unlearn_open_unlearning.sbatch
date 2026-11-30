@@ -141,7 +141,7 @@ echo "Forget data: $BRAND_FILE"
 echo "Retain data: $RETAIN_FILE"
 echo "Output: $OUTPUT_DIR"
 
-exec "$ENV_DIR/bin/accelerate" launch \
+"$ENV_DIR/bin/accelerate" launch \
   --config_file configs/accelerate/unbranding_a100.yaml \
   --main_process_port "$MASTER_PORT" \
   src/train.py \
@@ -168,3 +168,35 @@ exec "$ENV_DIR/bin/accelerate" launch \
   "paths.root_dir=$REPO_ROOT" \
   "paths.output_dir=$OUTPUT_DIR" \
   "task_name=$TASK_NAME"
+
+echo "Training completed. Starting validation generation."
+
+VALIDATION_MODEL_CONFIG="${VALIDATION_MODEL_CONFIG:-qwen3-8b-base}"
+
+VALIDATION_OUTPUT="$REPO_ROOT/results/open_unlearning/validation"
+
+scripts/container.sh eval/generate_validation.py \
+    --model-path "$OUTPUT_DIR" \
+    --model-config "$VALIDATION_MODEL_CONFIG" \
+    --model-name "$MODEL_NAME" \
+    --model-label "$TASK_NAME" \
+    --brand "$BRAND_SLUG" \
+    --val-dir "$REPO_ROOT/dataset/val" \
+    --out "$VALIDATION_OUTPUT" \
+    --batch-size 32
+
+echo "Validation generation completed successfully."
+
+echo "Removing training checkpoint..."
+
+case "$OUTPUT_DIR" in
+    "$REPO_ROOT"/saves/*)
+        rm -rf -- "$OUTPUT_DIR"
+        ;;
+    *)
+        echo "ERROR: Refusing to delete unexpected path: $OUTPUT_DIR" >&2
+        exit 1
+        ;;
+esac
+
+echo "Checkpoint removed."
