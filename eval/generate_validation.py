@@ -72,6 +72,7 @@ def load_validation_records(val_dir, category, brand):
                             f"Missing answer in retain record {index}"
                         )
                     record["reference"] = [record["answer"]]
+                record.pop("answer", None)
 
             else:
                 if not record.get("prompt"):
@@ -96,7 +97,30 @@ def atomic_write_jsonl(path, records):
     path = Path(path)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
 
-    write_jsonl(tmp_path, records)
+    field_order = (
+        "id",
+        "brand_category",
+        "brand",
+        "task",
+        "prompt",
+        "response",
+        "prompt_category",
+        "expected_brands",
+        "reference",
+    )
+    ordered_records = []
+    for record in records:
+        ordered = {key: record[key] for key in field_order if key in record}
+        ordered.update(
+            (key, value)
+            for key, value in record.items()
+            if key not in ordered and key != "model"
+        )
+        if "model" in record:
+            ordered["model"] = record["model"]
+        ordered_records.append(ordered)
+
+    write_jsonl(tmp_path, ordered_records)
     os.replace(tmp_path, path)
 
 
@@ -105,6 +129,7 @@ def main():
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--model-config", required=True)
     parser.add_argument("--model-name", required=True)
+    parser.add_argument("--method", required=True)
     parser.add_argument("--model-label", required=True)
     parser.add_argument("--brand", required=True)
     parser.add_argument("--val-dir", default=str(REPO_ROOT / "dataset" / "val"))
@@ -130,7 +155,13 @@ def main():
     records = load_validation_records(args.val_dir, category, brand)
 
     # Keep each model and parameter configuration in a separate output file.
-    output_path = Path(args.out) / args.model_name / brand / f"{args.model_label}.jsonl"
+    output_path = (
+        Path(args.out)
+        / args.model_name
+        / slugify(args.method)
+        / brand
+        / f"{args.model_label}.jsonl"
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     completed = {} if args.no_resume else completed_records(output_path)
@@ -202,6 +233,9 @@ def main():
 
         del model
 
+    # Rewrite even when every record resumed from disk so the output schema
+    # and field order stay consistent across complete and partial runs.
+    atomic_write_jsonl(output_path, records)
     saved_records = read_jsonl(output_path)
     if len(records) != len(saved_records):
         raise RuntimeError("Output record count mismatch")

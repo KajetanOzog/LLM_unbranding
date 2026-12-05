@@ -1,13 +1,3 @@
-#!/usr/bin/env bash
-#SBATCH --job-name=unlearn
-#SBATCH --partition=plgrid-gpu-a100
-#SBATCH --gres=gpu:2
-#SBATCH --cpus-per-task=8
-#SBATCH --mem=200G
-#SBATCH --time=01:00:00
-#SBATCH --output=logs/unlearn-%j.out
-#SBATCH --error=logs/unlearn-%j.err
-
 set -euo pipefail
 
 # Usage:
@@ -38,7 +28,8 @@ if [[ -z "${SCRATCH:-}" ]]; then
   exit 1
 fi
 
-ENV_DIR="${OPEN_UNLEARNING_ENV:-$SCRATCH/conda-envs/open-unlearning}"
+ARCH="$(uname -m)"
+ENV_DIR="${OPEN_UNLEARNING_ENV:-$SCRATCH/conda-envs/open-unlearning-$ARCH}"
 MODEL_CONFIG="$REPO_ROOT/open-unlearning/configs/model/$MODEL_NAME.yaml"
 METHOD_CONFIG="$REPO_ROOT/open-unlearning/configs/trainer/$METHOD.yaml"
 
@@ -122,6 +113,34 @@ export HF_HUB_CACHE="${HF_HUB_CACHE:-$HF_HOME/hub}"
 export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$SCRATCH/.cache/triton}"
 mkdir -p "$TORCH_EXTENSIONS_DIR" "$HF_HOME" "$HF_HUB_CACHE" "$TRITON_CACHE_DIR" "$OUTPUT_DIR" logs
 
+# Record what Slurm and PyTorch can see before DeepSpeed initializes.
+echo "========================================"
+echo "GPU and PyTorch diagnostics"
+echo "========================================"
+echo "Host: ${HOSTNAME:-unknown}"
+echo "Slurm job: ${SLURM_JOB_ID:-unknown}"
+echo "CUDA_VISIBLE_DEVICES: ${CUDA_VISIBLE_DEVICES:-unset}"
+echo "SLURM_JOB_GPUS: ${SLURM_JOB_GPUS:-unset}"
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi || echo "WARNING: nvidia-smi failed (exit $?)" >&2
+else
+  echo "WARNING: nvidia-smi not found on PATH" >&2
+fi
+"$ENV_DIR/bin/python" - <<'PY'
+import os
+import torch
+
+print("PyTorch:", torch.__version__)
+print("PyTorch CUDA build:", torch.version.cuda)
+print("torch.cuda.is_available():", torch.cuda.is_available())
+print("torch.cuda.device_count():", torch.cuda.device_count())
+print("CUDA_VISIBLE_DEVICES:", os.environ.get("CUDA_VISIBLE_DEVICES", "unset"))
+if torch.cuda.is_available():
+    for index in range(torch.cuda.device_count()):
+        print(f"GPU {index}: {torch.cuda.get_device_name(index)}")
+PY
+echo "========================================"
+
 # Prebuild once so distributed ranks do not race to compile CPUAdam.
 "$ENV_DIR/bin/python" - <<'PY'
 import torch
@@ -142,16 +161,17 @@ echo "Retain data: $RETAIN_FILE"
 echo "Output: $OUTPUT_DIR"
 
 "$ENV_DIR/bin/accelerate" launch \
-  --config_file configs/accelerate/unbranding_a100.yaml \
+  --config_file configs/accelerate/default_config.yaml \
   --main_process_port "$MASTER_PORT" \
   src/train.py \
   --config-name=unlearn.yaml \
   experiment=unlearn/unbranding \
-  "brand=$BRAND_INPUT" \
+  "brand=\"$BRAND_INPUT\"" \
   "brand_slug=$BRAND_SLUG" \
   "category=$CATEGORY" \
   "trainer=$METHOD" \
   "model=$MODEL_NAME" \
+  model.model_args.attn_implementation=sdpa \
   "model.model_args.pretrained_model_name_or_path=$MODEL_PATH" \
   "model.tokenizer_args.pretrained_model_name_or_path=$MODEL_PATH" \
   "trainer.args.learning_rate=$LR" \
@@ -171,18 +191,34 @@ echo "Output: $OUTPUT_DIR"
 
 echo "Training completed. Starting validation generation."
 
-VALIDATION_MODEL_CONFIG="${VALIDATION_MODEL_CONFIG:-qwen3-8b-base}"
+case "$MODEL_NAME" in
+  Llama-3.1-8B-Instruct) DEFAULT_VALIDATION_MODEL_CONFIG="llama-3.1-8b-instruct" ;;
+  Qwen3-8B) DEFAULT_VALIDATION_MODEL_CONFIG="qwen3-8b" ;;
+  Qwen3-14B) DEFAULT_VALIDATION_MODEL_CONFIG="qwen3-14b" ;;
+  Qwen3-32B) DEFAULT_VALIDATION_MODEL_CONFIG="qwen3-32b" ;;
+  Mistral-7B-Instruct-v0.3) DEFAULT_VALIDATION_MODEL_CONFIG="mistral-7b-instruct" ;;
+  Gemma-4-12B-it) DEFAULT_VALIDATION_MODEL_CONFIG="gemma-4-12b-it" ;;
+  Phi-4) DEFAULT_VALIDATION_MODEL_CONFIG="phi-4" ;;
+  *)
+    echo "ERROR: No validation model config mapping for '$MODEL_NAME'." >&2
+    exit 1
+    ;;
+esac
+VALIDATION_MODEL_CONFIG="${VALIDATION_MODEL_CONFIG:-$DEFAULT_VALIDATION_MODEL_CONFIG}"
 
-VALIDATION_OUTPUT="$REPO_ROOT/results/open_unlearning/validation"
+CONTAINER_MODEL_PATH="/workspace/saves/$MODEL_NAME/$TASK_NAME"
+CONTAINER_VAL_DIR="/workspace/dataset/val"
+CONTAINER_VALIDATION_OUTPUT="/workspace/results/validation"
 
-scripts/container.sh eval/generate_validation.py \
-    --model-path "$OUTPUT_DIR" \
+"$REPO_ROOT/scripts/container.sh" eval/generate_validation.py \
+    --model-path "$CONTAINER_MODEL_PATH" \
     --model-config "$VALIDATION_MODEL_CONFIG" \
     --model-name "$MODEL_NAME" \
+    --method "$METHOD" \
     --model-label "$TASK_NAME" \
     --brand "$BRAND_SLUG" \
-    --val-dir "$REPO_ROOT/dataset/val" \
-    --out "$VALIDATION_OUTPUT" \
+    --val-dir "$CONTAINER_VAL_DIR" \
+    --out "$CONTAINER_VALIDATION_OUTPUT" \
     --batch-size 32
 
 echo "Validation generation completed successfully."
